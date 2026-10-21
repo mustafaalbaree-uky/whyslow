@@ -50,7 +50,9 @@ counts. Swap and compressor only count while memory is tight: pressure elevated,
 or the compressor holding over a quarter of RAM with under a tenth unused. Every
 memory threshold is a share of installed RAM.
 
-**CPU.** Load average against core count, and anything above 15 percent.
+**CPU.** Load average against core count, and anything above 15 percent. An
+app holding a full core with over an hour of CPU spent is sampled again five
+seconds later, and if it is still spinning the fix force quits and reopens it.
 
 **Processes.** Dev servers left running from sessions that ended days ago,
 scripts running more than one copy of themselves, and how many Claude Code
@@ -120,3 +122,10 @@ are no longer reported as stale, since killing one only restarts it; a launcher
 and the process it started count as one server, not duplicates; and the
 simulator runtime fix never deletes the newest iOS runtime, which device builds
 to the iPhone depend on. It used to run `simctl runtime delete all`.
+
+On 21 Oct 2026 Bitwarden's window process had been spinning one core for about
+8 hours and every check passed: one core of twelve barely moves the load
+average, and `ps` averaged it over a week to a few percent. It also ignored a
+normal quit, so the fix is `kill -9` on the whole app and `open` to bring it
+back. macOS daemons under `/System` and `/usr` are left out of this check;
+they settle on their own and the System checks name the common ones.

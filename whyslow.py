@@ -11,6 +11,7 @@ import json
 import os
 import plistlib
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -101,6 +102,18 @@ def etime_seconds(etime):
     return days * 86400 + parts[0] * 3600 + parts[1] * 60 + parts[2]
 
 
+def cputime_seconds(t):
+    """Parse ps time ([dd-][hh:]mm:ss.cc) into seconds."""
+    days = 0
+    if "-" in t:
+        d, t = t.split("-", 1)
+        days = int(d)
+    secs = 0.0
+    for part in t.split(":"):
+        secs = secs * 60 + float(part)
+    return days * 86400 + secs
+
+
 def duration(secs):
     if secs < 3600:
         return f"{secs // 60}m"
@@ -113,13 +126,13 @@ def processes():
     """Every process as a dict. Cached for the life of one run."""
     if getattr(processes, "_cache", None) is not None:
         return processes._cache
-    out = sh(["ps", "-Ao", "pid=,ppid=,%cpu=,rss=,etime=,ucomm=,command="])
+    out = sh(["ps", "-Ao", "pid=,ppid=,%cpu=,rss=,etime=,time=,ucomm=,command="])
     rows = []
     for line in out.splitlines():
-        parts = line.split(None, 6)
-        if len(parts) < 7:
+        parts = line.split(None, 7)
+        if len(parts) < 8:
             continue
-        pid, ppid, cpu, rss, etime, ucomm, command = parts
+        pid, ppid, cpu, rss, etime, cputime, ucomm, command = parts
         try:
             exe = command.split()[0] if command.split() else ucomm
             rows.append({
@@ -128,6 +141,7 @@ def processes():
                 "cpu": float(cpu),
                 "rss": int(rss) * 1024,
                 "age": etime_seconds(etime),
+                "cputime": cputime_seconds(cputime),
                 "name": os.path.basename(exe),
                 "ucomm": ucomm,
                 "cmd": command,
@@ -667,6 +681,70 @@ def check_system_daemons():
     return findings
 
 
+# Work he starts on purpose and that can legitimately hold a core for hours.
+EXPECTED_BUSY = ("starloft-loop", "musecode-starloft-loop", "/Code/starloft")
+
+
+def check_runaway():
+    """One process spinning a full core for hours, like Bitwarden's renderer on 21 Oct 2026.
+
+    The load average and the lifetime %cpu both hide this: one core of twelve
+    barely moves the load, and an app open for a week averages it down to a few
+    percent. So it takes a live core, an hour of CPU already spent, and a second
+    look a few seconds later to be sure it is still spinning."""
+    # macOS daemons settle on their own, and check_system_daemons names the known ones
+    candidates = [p for p in processes()
+                  if p["cpu"] >= 70 and p["cputime"] >= 3600
+                  and not p["cmd"].startswith(("/System/", "/usr/", "/sbin/"))
+                  and p["ucomm"] != "kernel_task"
+                  and not any(k in p["cmd"] for k in EXPECTED_BUSY)]
+    if not candidates:
+        return []
+
+    window = 5
+    pids = ",".join(str(p["pid"]) for p in candidates)
+    before = sh(["ps", "-o", "pid=,time=", "-p", pids])
+    time.sleep(window)
+    after = sh(["ps", "-o", "pid=,time=", "-p", pids])
+
+    def parse(out):
+        return {int(a): cputime_seconds(b) for a, b in
+                (line.split() for line in out.splitlines() if len(line.split()) == 2)}
+
+    t0, t1 = parse(before), parse(after)
+    findings = []
+    for p in candidates:
+        if p["pid"] not in t0 or p["pid"] not in t1:
+            continue
+        share = (t1[p["pid"]] - t0[p["pid"]]) / window
+        if share < 0.85:
+            continue
+
+        m = re.match(r"(.*?/([^/]+)\.app)/", p["cmd"])
+        if m:
+            bundle, app = m.group(1), m.group(2)
+            group = [q for q in processes() if q["cmd"].startswith(bundle + "/")]
+            kill = " ".join(str(q["pid"]) for q in group)
+            fix = Fix(f"Force quit {app} and reopen it",
+                      f"kill -9 {kill}; sleep 2; open {shlex.quote(bundle)}",
+                      caution=f"Anything unsaved in {app} is lost.", heavy=True)
+            who = app
+        else:
+            fix = Fix(f"Stop pid {p['pid']}", ["kill", str(p["pid"])],
+                      caution="Check it is not a job you started.", heavy=True)
+            who = p["name"]
+
+        findings.append(Finding(
+            HIGH, f"{who} is stuck on a full core",
+            f"{p['name']} (pid {p['pid']}) used {share * 100:.0f} percent of a core "
+            f"for {window} seconds straight and has spent {duration(int(p['cputime']))} "
+            f"of CPU since it started {duration(p['age'])} ago.",
+            evidence=[f"pid {p['pid']}  {p['cmd'][:120]}"],
+            fix=fix,
+        ))
+    return findings
+
+
 def check_uptime():
     out = sh(["sysctl", "-n", "kern.boottime"])
     m = re.search(r"sec = (\d+)", out)
@@ -762,6 +840,7 @@ CHECKS = [
     ("disk", check_disk),
     ("memory", check_memory),
     ("cpu", check_load),
+    ("runaway", check_runaway),
     ("servers", check_stale_servers),
     ("duplicates", check_duplicates),
     ("sessions", check_claude_sessions),
