@@ -54,6 +54,12 @@ memory threshold is a share of installed RAM.
 app holding a full core with over an hour of CPU spent is sampled again five
 seconds later, and if it is still spinning the fix force quits and reopens it.
 
+**Zen tabs.** A Zen content process at 50 percent CPU or above, or holding 2 GB,
+is named by the tab it renders, using the snapshot the Tabwatch extension
+(`~/Code/tabwatch`) writes to `~/.cache/tabwatch/zen.json` every 15 seconds. The
+fix kills only that process, so its tabs show a crash page and the rest of Zen
+stays open. Without a current snapshot the process is still flagged, unnamed.
+
 **Processes.** Dev servers left running from sessions that ended days ago,
 scripts running more than one copy of themselves, and how many Claude Code
 sessions are open at once.

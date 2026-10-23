@@ -697,6 +697,7 @@ def check_runaway():
                   if p["cpu"] >= 70 and p["cputime"] >= 3600
                   and not p["cmd"].startswith(("/System/", "/usr/", "/sbin/"))
                   and p["ucomm"] != "kernel_task"
+                  and not is_zen_tab_process(p)
                   and not any(k in p["cmd"] for k in EXPECTED_BUSY)]
     if not candidates:
         return []
@@ -741,6 +742,82 @@ def check_runaway():
             f"of CPU since it started {duration(p['age'])} ago.",
             evidence=[f"pid {p['pid']}  {p['cmd'][:120]}"],
             fix=fix,
+        ))
+    return findings
+
+
+TABWATCH_SNAPSHOT = os.path.join(HOME, ".cache", "tabwatch", "zen.json")
+
+
+def is_zen_tab_process(p):
+    return "/Zen.app/" in p["cmd"] and p["name"] == "plugin-container" and "-isForBrowser" in p["cmd"]
+
+
+def zen_snapshot():
+    """Tabwatch's snapshot of Zen's processes and the tabs each one renders, if current.
+
+    Only the browser knows which tab a content process holds, so this comes from
+    the Tabwatch extension (~/Code/tabwatch), which writes it every 15 seconds."""
+    if getattr(zen_snapshot, "_cache", None) is not None:
+        return zen_snapshot._cache or None
+    snap = False
+    try:
+        with open(TABWATCH_SNAPSHOT) as f:
+            data = json.load(f)
+        fresh = time.time() - data.get("written", 0) / 1000 < 60
+        if fresh and any(p["pid"] == data.get("zen_pid") for p in processes()):
+            snap = data
+    except Exception:
+        pass
+    zen_snapshot._cache = snap
+    return snap or None
+
+
+def zen_tab_label(proc):
+    tabs = proc.get("tabs") or []
+    if tabs:
+        name = tabs[0]["title"] or tabs[0]["host"]
+        return name if len(tabs) == 1 else f"{name} and {len(tabs) - 1} more tabs"
+    frames = proc.get("frame_in") or []
+    if frames:
+        return f"a frame from {proc.get('origin') or 'another site'} in {frames[0]['title'] or frames[0]['host']}"
+    return None
+
+
+def check_zen_tabs():
+    """A Zen tab burning CPU or holding gigabytes, named by its title.
+
+    Without Tabwatch running it still flags the process, but cannot say which tab it is."""
+    live_cpu()
+    zen = [p for p in processes() if is_zen_tab_process(p)]
+    if not zen:
+        return []
+    snap = zen_snapshot()
+    by_pid = {p["pid"]: p for p in snap["procs"]} if snap else {}
+    findings = []
+    for p in zen:
+        s = by_pid.get(p["pid"], {})
+        cpu30 = s.get("cpu_30s")
+        cpu = max(p["cpu"], cpu30 or 0)
+        mem = s.get("memory") or p["rss"]
+        if cpu < 50 and mem < 2 * 1024 ** 3:
+            continue
+        label = zen_tab_label(s) or "a Zen tab"
+        short = label if len(label) <= 60 else label[:57] + "..."
+        host = ((s.get("tabs") or s.get("frame_in") or [{}])[0]).get("host")
+        title = f"{short} is using {cpu:.0f} percent CPU" if cpu >= 50 else f"{short} holds {human(mem)}"
+        detail = f"{host + ': ' if host else ''}{p['cpu']:.0f} percent CPU now"
+        if cpu30 is not None:
+            detail += f", {cpu30} percent over the last 30 seconds"
+        detail += f", {human(mem)} of memory."
+        if not snap:
+            detail += " Tabwatch is not running in Zen, so the tab cannot be named."
+        ev = [f"{t['title'][:70]}  ({t['host']})" for t in s.get("tabs", [])]
+        ev += [f"frame in {t['title'][:60]}  ({t['host']})" for t in s.get("frame_in", [])]
+        findings.append(Finding(
+            HIGH if cpu >= 100 or mem >= 4 * 1024 ** 3 else MED, title, detail, evidence=ev[:8],
+            fix=Fix(f"Kill the Zen process rendering {short}", ["kill", str(p["pid"])],
+                    caution="Its tabs show a crash page until reloaded.", heavy=True),
         ))
     return findings
 
@@ -841,6 +918,7 @@ CHECKS = [
     ("memory", check_memory),
     ("cpu", check_load),
     ("runaway", check_runaway),
+    ("zen", check_zen_tabs),
     ("servers", check_stale_servers),
     ("duplicates", check_duplicates),
     ("sessions", check_claude_sessions),
@@ -865,7 +943,10 @@ How to judge:
   tab still busy long after a meeting would have ended).
 - Match browser content processes to the open tabs. A heavy browser content
   process plus coreaudiod and video decoder activity usually means a call or
-  video in a tab; name the tab he would recognise.
+  video in a tab; name the tab he would recognise. zen_processes, when present,
+  comes from the Tabwatch extension and says exactly which tabs each Zen content
+  process renders: name the tab from it instead of guessing from
+  zen_tabs_most_recent_first.
 - A server whose port appears in an open tab, or that the port registry says is
   a LaunchAgent, is in use. Never suggest stopping it.
 - Process cpu_pct values are a live one second sample. macOS load average
@@ -991,6 +1072,18 @@ def browser_tabs(limit=80):
     return tabs[:limit]
 
 
+def zen_processes_context():
+    """Zen content processes with their live CPU and the tabs Tabwatch says they render."""
+    snap = zen_snapshot()
+    if not snap:
+        return None
+    live = {p["pid"]: p["cpu"] for p in processes()}
+    rows = [{"pid": p["pid"], "cpu_pct_now": round(live.get(p["pid"], 0)), "cpu_pct_30s": p["cpu_30s"],
+             "memory": human(p["memory"]), "tabs": p["tabs"], "frame_in": p["frame_in"]}
+            for p in snap["procs"] if p["tabs"] or p["frame_in"]]
+    return sorted(rows, key=lambda r: -r["cpu_pct_now"])[:25]
+
+
 def listening_servers():
     out = sh(["lsof", "-nP", "-iTCP", "-sTCP:LISTEN"])
     by_pid = {}
@@ -1064,6 +1157,7 @@ def gather_context(findings):
         "process_counts": {k: v for k, v in sorted(counts.items(), key=lambda x: -x[1])[:15] if v > 2},
         "listening_servers": listening_servers(),
         "zen_tabs_most_recent_first": browser_tabs(),
+        "zen_processes": zen_processes_context(),
         "port_registry": open(registry).read()[:12000] if os.path.exists(registry) else None,
     }
 
