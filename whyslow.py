@@ -541,9 +541,14 @@ def check_stale_servers():
         (r"jekyll|hugo serve", "static site server"),
     ]
     managed = launchd_pids()
+    in_use = servers_with_clients()
     stale = []
     for p in processes():
         if p["age"] < 6 * 3600 or p["pid"] in managed or p["ppid"] in managed:
+            continue
+        # Something is talking to it right now (tok-s-counter's proxy on 11435
+        # was flagged on 18 Dec 2026 while its menu bar app was connected).
+        if p["pid"] in in_use:
             continue
         for pat, label in patterns:
             if re.search(pat, p["cmd"], re.I):
@@ -587,6 +592,25 @@ def check_stale_servers():
                     gain=ram, caution="Restart it with the project's usual command."),
         ))
     return findings
+
+
+def servers_with_clients():
+    """Pids of listening servers that another process is connected to now."""
+    listen = {}
+    for line in sh(["lsof", "-nP", "-iTCP", "-sTCP:LISTEN"]).splitlines()[1:]:
+        parts = line.split()
+        if len(parts) >= 9 and parts[1].isdigit():
+            listen.setdefault(parts[8].rsplit(":", 1)[-1], set()).add(int(parts[1]))
+    busy = set()
+    for line in sh(["lsof", "-nP", "-iTCP", "-sTCP:ESTABLISHED"]).splitlines()[1:]:
+        parts = line.split()
+        if len(parts) < 9 or "->" not in parts[8] or not parts[1].isdigit():
+            continue
+        port = parts[8].split("->", 1)[1].rsplit(":", 1)[-1]
+        for server in listen.get(port, ()):
+            if server != int(parts[1]):
+                busy.add(server)
+    return busy
 
 
 def check_duplicates():
